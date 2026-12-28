@@ -1,0 +1,77 @@
+Silentium (Hack The Box) — Writeup di squadra
+Scritto durante un lab di gruppo, come esercizio pratico di penetration testing. Non è un writeup "da professionista": lo condividiamo così com'è, con i dubbi e i tentativi, perché è un buon esempio di come lavoriamo e impariamo insieme.
+1. Ricognizione iniziale
+Abbiamo iniziato con una scansione delle porte con `rustscan`, per capire rapidamente quali servizi fossero esposti:
+```
+rustscan -a $targetIp --ulimit 1000 -r 1-65535 -- -A -sC -Pn
+```
+Risultato: due porte aperte.
+22/tcp — SSH (OpenSSH 9.6)
+80/tcp — un sito web (nginx), intitolato "Silentium | Institutional Capital & Lending Solutions"
+Il titolo ci ha fatto capire che si trattava di un sito che simula una finanziaria. Come prima cosa abbiamo aggiunto il dominio al file `/etc/hosts`, passaggio quasi sempre necessario per le macchine di Hack The Box:
+```
+echo "10.129.X.X  silentium.htb" | sudo tee -a /etc/hosts
+```
+2. Un po' di OSINT sul sito
+Visitando il sito abbiamo guardato la sezione "team", dove sono elencati i membri dell'azienda (fittizia). Tra i nomi compare ben, descritto come responsabile dei sistemi finanziari. Un dettaglio del genere, in un esercizio come questo, è quasi sempre un indizio: potrebbe essere un nome utente valido su qualche applicazione interna.
+3. Alla ricerca di altri sottodomini
+Con `gobuster` abbiamo provato a cercare eventuali vhost/sottodomini nascosti:
+```
+gobuster vhost -u http://silentium.htb --ad \
+  -w /home/kali/wordlists/SecLists/Discovery/DNS/subdomains-top1million-20000.txt
+```
+Abbiamo trovato `staging.silentium.htb`, aggiunto anch'esso in `/etc/hosts`. Aprendolo, ci siamo trovati davanti al login di Flowise, una piattaforma open-source per costruire agenti AI e automazioni con un'interfaccia visuale.
+Controllando la versione installata:
+```
+curl -s http://staging.silentium.htb/api/v1/version
+{"version":"3.0.5"}
+```
+4. Primo accesso
+A questo punto abbiamo messo insieme due indizi: il nome ben trovato nel sito, e il dominio interno `silentium.htb`. Seguendo la logica tipica delle macchine di HTB, abbiamo provato l'email `ben@silentium.htb` sulla funzione di reset password di Flowise.
+Il sistema ci ha permesso di avviare il reset, generando un token temporaneo:
+```
+curl -s -X POST http://staging.silentium.htb/api/v1/account/forgot-password \
+  -H "Content-Type: application/json" \
+  -d '{"user":{"email":"ben@silentium.htb"}}' | jq
+```
+Con quel token abbiamo impostato una nuova password e ottenuto l'accesso al portale di staging.
+5. Dall'accesso alla shell (CVE-2025-59528)
+Una volta dentro, abbiamo cercato se la versione di Flowise installata (3.0.5) fosse vulnerabile a qualche exploit noto. Risultava affetta dalla CVE-2025-59528, che permette di eseguire comandi sul server.
+Passaggi seguiti (con l'aiuto della documentazione pubblica sulla CVE):
+Preparata una piccola reverse shell in Python, salvata come file senza estensione (`x`).
+Avviato un listener in ascolto sulla nostra macchina (`nc -lnvp 9001`).
+Avviato un piccolo server HTTP (`python3 -m http.server 80`) per servire il file `x`.
+Inviata una richiesta all'endpoint vulnerabile di Flowise, che ha scaricato ed eseguito il nostro script.
+Appena lanciata la richiesta, sul listener è arrivata una shell: eravamo dentro il container che fa girare Flowise.
+6. Recupero credenziali dall'ambiente
+Da dentro il container abbiamo controllato le variabili d'ambiente (spesso contengono informazioni utili, come password o chiavi):
+```
+cat /proc/1/environ | tr '\0' '\n'
+```
+Tra le variabili trovate c'era una password SMTP. Dato che avevamo già un nome utente (`ben`), abbiamo provato quella stessa password per il login SSH sulla macchina reale (non più il container) — ed ha funzionato.
+```
+ssh ben@10.129.xx.xx
+```
+Da lì siamo riusciti a leggere la prima flag (`user.txt`).
+7. Verso la root: alla scoperta di Gogs
+Una volta dentro come utente `ben`, abbiamo controllato cosa fosse in esecuzione sulla macchina con `netstat`. Oltre a Flowise (visibile solo in locale sulla porta 3000), abbiamo notato un altro servizio interno sulla porta 3001: Gogs, un servizio Git self-hosted, in esecuzione come root.
+Tunnel SSH
+Per poterci collegare a quel servizio, raggiungibile solo da dentro la macchina, abbiamo creato un tunnel SSH dalla nostra postazione:
+```
+ssh -L 3001:127.0.0.1:3001 ben@silentium.htb
+```
+In questo modo, aprendo `127.0.0.1:3001` sul nostro browser, in realtà stavamo parlando con il servizio Gogs interno alla macchina.
+Lo sfruttamento (CVE-2025-8110)
+Controllando la versione di Gogs (0.13.3), abbiamo trovato che è vulnerabile alla CVE-2025-8110, una vulnerabilità che permette l'esecuzione di comandi sfruttando una gestione non corretta dei symlink.
+Abbiamo usato un proof-of-concept pubblico, reperito su GitHub, adattandolo leggermente: lo script originale registrava automaticamente un utente, ma Gogs aveva il captcha attivo, quindi abbiamo creato un account manualmente dall'interfaccia web e modificato lo script per usarlo.
+Dopo aver messo in ascolto un listener ed eseguito lo script, abbiamo ricevuto una shell — questa volta con permessi di root.
+8. Conclusione
+Siamo riusciti a leggere anche la flag finale (`root.txt`).
+
+Cosa ci portiamo a casa
+Fare questa macchina in gruppo ci ha aiutato a capire meglio alcuni concetti chiave del penetration testing:
+L'importanza dell'OSINT (anche un nome trovato su un sito può diventare la chiave di tutto).
+Come cercare e sfruttare CVE pubbliche, leggendo documentazione e PoC esistenti.
+L'uso dei tunnel SSH per raggiungere servizi interni non esposti.
+Quanto spesso credenziali e segreti finiscano, per errore, nelle variabili d'ambiente.
+Siamo ancora all'inizio del nostro percorso e non pretendiamo di aver fatto tutto nel modo più elegante possibile: l'obiettivo di questo esercizio era proprio imparare facendo, confrontandoci in squadra passo per passo.
